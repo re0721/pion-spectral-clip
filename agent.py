@@ -19,7 +19,7 @@ from utils import (create_block_diag_matrix, IdentityActivation,
                                     DiagLinear, ScaleLayer, ConcatReLU)
 from regularizers import SpectralRegularizer, isometry_penalty, InitSpectrumRegularizer
 from interventions import ContinualBackprop, ReDo
-from pion_optimizer import build_pion_optimizer, pion_named_weights, PION_UPDATE_MODES, PION_GRAD_PREPROCESS, PION_NORM_MODES
+from pion_optimizer import build_pion_optimizer, pion_named_weights, PION_UPDATE_MODES, PION_GRAD_PREPROCESS, PION_NORM_MODES, PION_SPECTRUM_MODES
 from pion_initialization import initialize_pion_weights, validate_pion_initialization
 from pion_init_options import canonicalize_pion_initialization
 from cayley_optimizer import install_cayley, cayley_parameter_groups
@@ -56,6 +56,7 @@ class PPO_Agent:
                  pion=False, pion_rms_constant=0.2, pion_exponential='taylor2',
                  pion_init='benchmark', pion_init_gain=None, pion_init_std=0.02, pion_mode='bilateral',
                  pion_grad_preprocess='none', pion_norm_mode='absolute', pion_rho=1.0,
+                 pion_spectrum_mode='fixed', pion_sigma_min=0.0, pion_sigma_max=1.0,
                  pion_spectral_clip_alpha=0.0, pion_spectral_clip_every=50000,
                  pion_head_lr=None, pion_clip_lr=None,
                  network_type='mlp',
@@ -143,6 +144,9 @@ class PPO_Agent:
         self.pion_grad_preprocess = str(pion_grad_preprocess)
         self.pion_norm_mode = str(pion_norm_mode)
         self.pion_rho = float(pion_rho)
+        self.pion_spectrum_mode = str(pion_spectrum_mode)
+        self.pion_sigma_min = float(pion_sigma_min)
+        self.pion_sigma_max = float(pion_sigma_max)
         self.pion_spectral_clip_alpha = float(pion_spectral_clip_alpha)
         self.pion_spectral_clip_every = int(pion_spectral_clip_every)
         self.pion_head_lr = None if pion_head_lr is None else float(pion_head_lr)
@@ -162,6 +166,12 @@ class PPO_Agent:
                 raise ValueError('pion_norm_mode must be one of ' + ', '.join(PION_NORM_MODES))
             if self.pion_norm_mode == 'relative' and not 0 < self.pion_rho < float('inf'):
                 raise ValueError('pion_rho must be finite and positive for relative norm')
+            if self.pion_spectrum_mode not in PION_SPECTRUM_MODES:
+                raise ValueError('pion_spectrum_mode must be one of ' + ', '.join(PION_SPECTRUM_MODES))
+            if self.pion_spectrum_mode != 'fixed' and self.pion_spectral_clip_alpha > 0:
+                raise ValueError('pion_spectrum_mode and pion_spectral_clip_alpha are mutually exclusive')
+            if self.pion_spectrum_mode == 'learnable' and not (0 <= self.pion_sigma_min < self.pion_sigma_max < float('inf')):
+                raise ValueError('pion learnable spectrum requires 0 <= pion_sigma_min < pion_sigma_max')
             validate_pion_initialization(
                 self.pion_init, gain=self.pion_init_gain,
                 std=self.pion_init_std, init_gain=init_gain,
@@ -336,6 +346,9 @@ class PPO_Agent:
                 rho=self.pion_rho,
                 spectral_clip_alpha=self.pion_spectral_clip_alpha,
                 spectral_clip_every=self.pion_spectral_clip_every,
+                spectrum_mode=self.pion_spectrum_mode,
+                sigma_min=self.pion_sigma_min,
+                sigma_max=self.pion_sigma_max,
             )
         elif self.adam_rms:
             self.optimizer = build_adam_rms_optimizer(

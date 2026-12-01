@@ -27,6 +27,7 @@ EFFECTIVE_AGENT_FIELDS = (
     'pion', 'pion_rms_constant', 'pion_exponential', 'pion_init',
     'pion_init_gain', 'pion_init_std', 'pion_initialization', 'pion_mode',
     'pion_norm_mode', 'pion_rho',
+    'pion_spectrum_mode', 'pion_sigma_min', 'pion_sigma_max',
 )
 
 

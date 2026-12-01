@@ -169,7 +169,7 @@ class ConfigDictConverter:
                                  'parseval_reg', 'parseval_num_groups',
                                  'iso_reg',
                                  'spectral_reg', 'spectral_reg_k', 'spectral_reg_power_iterations', 'init_spectrum_reg',
-                                 'pion', 'pion_rms_constant', 'pion_exponential', 'pion_init', 'pion_init_gain', 'pion_init_std', 'pion_mode', 'pion_grad_preprocess', 'pion_norm_mode', 'pion_rho', 'pion_spectral_clip_alpha', 'pion_spectral_clip_every', 'pion_head_lr', 'pion_clip_lr',
+                                 'pion', 'pion_rms_constant', 'pion_exponential', 'pion_init', 'pion_init_gain', 'pion_init_std', 'pion_mode', 'pion_grad_preprocess', 'pion_norm_mode', 'pion_rho', 'pion_spectrum_mode', 'pion_sigma_min', 'pion_sigma_max', 'pion_spectral_clip_alpha', 'pion_spectral_clip_every', 'pion_head_lr', 'pion_clip_lr',
                                  'cayley', 'cayley_learning_rate', 'cayley_init', 'cayley_init_gain', 'cayley_init_std',
                                  'tsallis_entropy', 'l2_init', 'group_sort', 'weight_init', 'init_gain',
                                  'cbp_replacement_rate', 'cbp_maturity_threshold', 'cbp_decay_rate',
@@ -193,7 +193,7 @@ class ConfigDictConverter:
                                  'parseval_reg', 'parseval_norm', 'parseval_num_groups',
                                  'iso_reg',
                                  'spectral_reg', 'spectral_reg_k', 'spectral_reg_power_iterations', 'init_spectrum_reg',
-                                 'pion', 'pion_rms_constant', 'pion_exponential', 'pion_init', 'pion_init_gain', 'pion_init_std', 'pion_mode', 'pion_grad_preprocess', 'pion_norm_mode', 'pion_rho', 'pion_spectral_clip_alpha', 'pion_spectral_clip_every', 'pion_head_lr', 'pion_clip_lr',
+                                 'pion', 'pion_rms_constant', 'pion_exponential', 'pion_init', 'pion_init_gain', 'pion_init_std', 'pion_mode', 'pion_grad_preprocess', 'pion_norm_mode', 'pion_rho', 'pion_spectrum_mode', 'pion_sigma_min', 'pion_sigma_max', 'pion_spectral_clip_alpha', 'pion_spectral_clip_every', 'pion_head_lr', 'pion_clip_lr',
                                  'cayley', 'cayley_learning_rate', 'cayley_init', 'cayley_init_gain', 'cayley_init_std',
                                  'l2_init',
                                  "parseval_last_layer", "rpo_alpha", 'weight_init', 'init_gain',
@@ -847,7 +847,7 @@ def _current_task_metadata(env, total_num_steps, change_freq):
 
 def main():
     from pion_init_options import PION_INITIALIZATIONS, canonicalize_pion_initialization
-    from pion_optimizer import PION_UPDATE_MODES, PION_GRAD_PREPROCESS, PION_NORM_MODES
+    from pion_optimizer import PION_UPDATE_MODES, PION_GRAD_PREPROCESS, PION_NORM_MODES, PION_SPECTRUM_MODES
 
     parser = argparse.ArgumentParser(description='Run RL experiments')
     parser.add_argument('--test_run', action='store_true', help='Run a test run with only 10k steps and eval/save every 2k steps')
@@ -1022,6 +1022,16 @@ def main():
                              'initial weight norm)')
     parser.add_argument('--pion_rho', type=float, default=1.0,
                         help='Relative update scale for Pion relative norm (HP-Pion); ignored for absolute')
+    parser.add_argument('--pion_spectrum_mode', choices=PION_SPECTRUM_MODES, default='fixed',
+                        help='Pion learnable-spectrum mode (BCD-Pion Block 3): fixed (no spectrum update, default), '
+                             'learnable (per-Ks-step SVD spectrum update g_s=diag(U^T G V) + clip to '
+                             '[pion_sigma_min, pion_sigma_max]), or learnable_noclip (spectrum update, no clip). '
+                             'Mutually exclusive with --pion_spectral_clip_alpha.')
+    parser.add_argument('--pion_sigma_min', type=float, default=0.0,
+                        help='Global lower spectral bound for learnable spectrum (absolute; orthogonal init has unit '
+                             'singular values, so this equals sigma_min/sigma_init)')
+    parser.add_argument('--pion_sigma_max', type=float, default=1.0,
+                        help='Global upper spectral bound for learnable spectrum')
     parser.add_argument('--pion_spectral_clip_alpha', type=float, default=0.0,
                         help='Allowable relative deviation of each singular value from its initial value for '
                              'Pion spectral clipping (0 disables). Singular values are clamped to '
@@ -1541,6 +1551,10 @@ def main():
             parser.error('--pion_head_lr must be finite and positive')
         if args.pion_clip_lr is not None and not 0 < args.pion_clip_lr < float('inf'):
             parser.error('--pion_clip_lr must be finite and positive')
+        if args.pion_spectrum_mode != 'fixed' and args.pion_spectral_clip_alpha > 0:
+            parser.error('--pion_spectrum_mode and --pion_spectral_clip_alpha are mutually exclusive')
+        if args.pion_spectrum_mode == 'learnable' and not (0 <= args.pion_sigma_min < args.pion_sigma_max < float('inf')):
+            parser.error('--pion_sigma_min/--pion_sigma_max must satisfy 0 <= sigma_min < sigma_max for learnable spectrum')
     if args.pion or args.cayley:
         # Pion 的 adamw 梯度预处理需要 weight_decay（解耦权重衰减）；其余 pion/cayley 仍拒绝。
         weight_decay_conflict = args.weight_decay
@@ -1781,6 +1795,9 @@ def main():
         'pion_grad_preprocess': str(args.pion_grad_preprocess),
         'pion_norm_mode': str(args.pion_norm_mode),
         'pion_rho': float(args.pion_rho),
+        'pion_spectrum_mode': str(args.pion_spectrum_mode),
+        'pion_sigma_min': float(args.pion_sigma_min),
+        'pion_sigma_max': float(args.pion_sigma_max),
         'pion_spectral_clip_alpha': float(args.pion_spectral_clip_alpha),
         'pion_spectral_clip_every': int(args.pion_spectral_clip_every),
         'pion_head_lr': None if args.pion_head_lr is None else float(args.pion_head_lr),

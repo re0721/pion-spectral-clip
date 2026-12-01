@@ -24,6 +24,7 @@ from pion_polar import polar_express_action
 PION_UPDATE_MODES = ('bilateral', 'left_only', 'right_only', 'alternate', 'bilateral_no_norm')
 PION_GRAD_PREPROCESS = ('none', 'adam', 'adamw', 'muon', 'muon_ns', 'adagrad', 'shampoo')
 PION_NORM_MODES = ('absolute', 'relative')
+PION_SPECTRUM_MODES = ('fixed', 'learnable', 'learnable_noclip')
 
 
 def _preprocess_grad(g, mode, state, step, betas, eps, shampoo_update_freq=100):
@@ -402,7 +403,8 @@ class Pion(Optimizer):
                  mode='bilateral', grad_preprocess='none', weight_decay=0.0,
                  shampoo_update_freq=100, norm_mode='absolute', rho=1.0,
                  spectral_clip_alpha=0.0, spectral_clip_every=50000,
-                 spectral_clip_lr=None):
+                 spectral_clip_lr=None, spectrum_mode='fixed',
+                 sigma_min=0.0, sigma_max=1.0):
         _validate(lr, rms_constant, exponential, eps)
         if mode not in PION_UPDATE_MODES:
             raise ValueError('Pion update mode must be one of ' + ', '.join(PION_UPDATE_MODES))
@@ -412,6 +414,12 @@ class Pion(Optimizer):
             raise ValueError('Pion relative norm requires a finite positive rho')
         if not isinstance(shampoo_update_freq, int) or shampoo_update_freq < 1:
             raise ValueError('Pion shampoo_update_freq must be a positive integer')
+        if spectrum_mode not in PION_SPECTRUM_MODES:
+            raise ValueError('Pion spectrum_mode must be one of ' + ', '.join(PION_SPECTRUM_MODES))
+        if spectrum_mode != 'fixed' and spectral_clip_alpha > 0:
+            raise ValueError('Pion spectrum_mode and spectral_clip_alpha are mutually exclusive')
+        if spectrum_mode == 'learnable' and not (0 <= sigma_min < sigma_max < float('inf')):
+            raise ValueError('Pion learnable spectrum requires 0 <= sigma_min < sigma_max')
         defaults = dict(lr=lr, rms_constant=rms_constant, exponential=exponential,
                         eps=eps, betas=betas, adam_eps=adam_eps, update='pion', mode=mode,
                         grad_preprocess=grad_preprocess, weight_decay=weight_decay,
@@ -423,6 +431,9 @@ class Pion(Optimizer):
         self._spectral_clip_alpha = spectral_clip_alpha
         self._spectral_clip_every = spectral_clip_every
         self._spectral_clip_lr = spectral_clip_lr
+        self._spectrum_mode = spectrum_mode
+        self._sigma_min = sigma_min
+        self._sigma_max = sigma_max
         for group in self.param_groups:
             _validate(group['lr'], group['rms_constant'], group['exponential'], group['eps'])
             if group['update'] not in ('pion', 'adam'):
@@ -463,7 +474,7 @@ class Pion(Optimizer):
                 state = self.state[parameter]
                 if not state:
                     state['step'] = torch.zeros((), dtype=torch.float32)
-                    if group['update'] == 'pion' and self._spectral_clip_alpha > 0:
+                    if group['update'] == 'pion' and (self._spectral_clip_alpha > 0 or self._spectrum_mode != 'fixed'):
                         flat0 = parameter.reshape(parameter.shape[0], -1).detach()
                         _, s0, _ = torch.linalg.svd(flat0, full_matrices=False)
                         state['lambda_init'] = s0.clone()
@@ -514,6 +525,9 @@ class Pion(Optimizer):
         if self._spectral_clip_alpha > 0 and self._spectral_clip_every > 0:
             if self._pion_update_count % self._spectral_clip_every == 0:
                 self._apply_spectral_clip(do_update=True)
+        if self._spectrum_mode != 'fixed' and self._spectral_clip_every > 0:
+            if self._pion_update_count % self._spectral_clip_every == 0:
+                self._apply_learnable_spectrum()
         return loss
 
     @torch.no_grad()
@@ -556,6 +570,41 @@ class Pion(Optimizer):
                 s_clip = torch.clamp(s, min=lower, max=upper)
                 parameter.copy_(((u * s_clip) @ vh).reshape_as(parameter))
 
+    @torch.no_grad()
+    def _apply_learnable_spectrum(self):
+        """BCD-Pion Block 3（方案 B 原位）：只沿奇异值方向做一步谱更新，再全局裁剪。
+
+        每个 pion 参数做一次 SVD  W = U diag(s) V^T，用链式法则的精确谱梯度
+        g_s = diag(U^T G V)（V = vh^T）对奇异值 s 做一步梯度下降
+        s <- s - eta_s * g_s，然后裁剪到全局 [sigma_min, sigma_max]，再重构
+        W <- U diag(s) V^T。方向 U/V 固定不动（由 Block 1/2 的 Pion 旋转负责），
+        谱的"可塑性窗口"由上下界控制：下界 sigma_min > 0 阻止有效秩坍缩（保可塑性），
+        上界 sigma_max 阻止前向激活/梯度范数爆炸（保稳定性）。
+        learnable_noclip 跳过裁剪（等价 sigma_min=0, sigma_max=+inf）。
+
+        注意：U/V 取自本步旋转后 W 的 SVD，梯度用本步原始 G（与论文 Algorithm 1
+        一致——G 每步只采样一次，四个 Block 复用）。谱步长复用 pion_clip_lr（eta_s）。
+        """
+        for group in self.param_groups:
+            if group['update'] != 'pion':
+                continue
+            eta_s = group['lr'] if self._spectral_clip_lr is None else self._spectral_clip_lr
+            do_clip = self._spectrum_mode == 'learnable'
+            for parameter in group['params']:
+                if 'lambda_init' not in self.state[parameter]:
+                    continue
+                flat_w = parameter.reshape(parameter.shape[0], -1)
+                u, s, vh = torch.linalg.svd(flat_w, full_matrices=False)
+                gradient = parameter.grad
+                if gradient is not None:
+                    flat_g = gradient.reshape(parameter.shape[0], -1)
+                    # g_s = diag(U^T G V)，其中 V = vh^T。
+                    g_s = torch.diag(u.T @ flat_g @ vh.T)
+                    s = s - eta_s * g_s
+                if do_clip:
+                    s = torch.clamp(s, min=self._sigma_min, max=self._sigma_max)
+                parameter.copy_(((u * s) @ vh).reshape_as(parameter))
+
     def final_spectral_clip(self):
         """训练结束后对隐藏层权重做一次最终谱裁剪（只裁剪，不更新）。"""
         if self._spectral_clip_alpha > 0:
@@ -575,7 +624,8 @@ def build_pion_optimizer(network, lr, head_lr=None, spectral_clip_lr=None, rms_c
                          exponential='taylor2', eps=1e-12, adam_eps=1e-5, betas=(0.9, 0.999), mode='bilateral',
                          grad_preprocess='none', weight_decay=0.0, shampoo_update_freq=100,
                          norm_mode='absolute', rho=1.0, spectral_clip_alpha=0.0,
-                         spectral_clip_every=50000):
+                         spectral_clip_every=50000, spectrum_mode='fixed',
+                         sigma_min=0.0, sigma_max=1.0):
     """Map square hidden weights to Pion and all remaining parameters to Adam.
 
     Non-square Linear weights (the input heads, input_dim != hidden_dim) are
@@ -613,4 +663,6 @@ def build_pion_optimizer(network, lr, head_lr=None, spectral_clip_lr=None, rms_c
                 shampoo_update_freq=shampoo_update_freq, norm_mode=norm_mode, rho=rho,
                 spectral_clip_alpha=spectral_clip_alpha,
                 spectral_clip_every=spectral_clip_every,
-                spectral_clip_lr=spectral_clip_lr)
+                spectral_clip_lr=spectral_clip_lr,
+                spectrum_mode=spectrum_mode,
+                sigma_min=sigma_min, sigma_max=sigma_max)
